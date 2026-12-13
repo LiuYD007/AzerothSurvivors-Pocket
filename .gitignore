@@ -1,0 +1,16 @@
+# 编译中间产物
+bin/
+obj/
+
+# 测试输出与日志
+*.log
+selftest.txt
+testwrite.txt
+flowtest.txt
+
+# 旧图标 / 图标源图（保留成品 game_new.ico 即可）
+game.ico
+icon_src/
+
+# Release 产物通过 GitHub Releases 发布，不入库
+publish/
