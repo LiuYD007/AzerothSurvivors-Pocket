@@ -232,7 +232,13 @@ static class Program
             FlowTest();
             return;
         }
-        ApplicationConfiguration.Initialize();
+        if (args.Length > 0 && args[0] == "--layoutcheck")
+        {
+            LayoutCheck();
+            return;
+        }
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new MainForm());
     }
 
@@ -272,7 +278,7 @@ static class Program
         catch (Exception ex) { L("EXCEPTION " + ex.Message); }
         finally
         {
-            try { System.IO.File.WriteAllLines(@"D:\Workspace\Azeroth\AzerothPocket\testwrite.txt", log); } catch { }
+            try { System.IO.File.WriteAllLines(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"testwrite.txt"), log); } catch { }
         }
     }
 
@@ -336,7 +342,7 @@ static class Program
         catch (Exception ex) { L("EXCEPTION " + ex.Message); }
         finally
         {
-            try { System.IO.File.WriteAllLines(@"D:\Workspace\Azeroth\AzerothPocket\flowtest.txt", log); } catch { }
+            try { System.IO.File.WriteAllLines(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"flowtest.txt"), log); } catch { }
         }
     }
 
@@ -379,6 +385,53 @@ static class Program
         Console.Error.WriteLine($"ICON_MADE {icoPath} sizes={string.Join(",", sizes)}");
     }
 
+    // 遍历全部语言做布局自检：越界、截断、多行高度、交互控件重叠
+    static void LayoutCheck()
+    {
+        var lines = new List<string>();
+        var form = new MainForm();
+        using (var bmp = new System.Drawing.Bitmap(1, 1))
+        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        {
+            for (int li = 0; li < I18n.Codes.Length; li++)
+            {
+                form.SetLanguage(li);
+                var issues = new List<string>();
+                var interactive = new List<System.Drawing.Rectangle>();
+                foreach (Control c in form.Controls)
+                {
+                    var r = c.Bounds;
+                    if (r.Left < 0 || r.Top < 0 || r.Right > form.ClientSize.Width + 1 || r.Bottom > form.ClientSize.Height + 1)
+                        issues.Add($"越界 {c.GetType().Name} '{c.Text}' {r}");
+                    if (c is Label || c is Button || c is CheckBox)
+                    {
+                        var parts = (c.Text ?? "").Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+                        float maxW = 0, needH = 0;
+                        foreach (var part in parts)
+                        {
+                            maxW = Math.Max(maxW, g.MeasureString(part, c.Font).Width);
+                            needH += g.MeasureString(string.IsNullOrEmpty(part) ? " " : part, c.Font, Math.Max(1, c.Width)).Height;
+                        }
+                        if (maxW > c.Width + 1 && parts.Length == 1)
+                            issues.Add($"截断 {c.GetType().Name} '{c.Text}' 需要 {maxW:F0}px 实有 {c.Width}px");
+                        if (needH > c.Height + 3)
+                            issues.Add($"高度不足 {c.GetType().Name} '{c.Text}' 需要 {needH:F0}px 实有 {c.Height}px");
+                    }
+                    if (c is TextBox || c is Button || c is CheckBox)
+                        interactive.Add(r);
+                }
+                for (int a = 0; a < interactive.Count; a++)
+                    for (int b = a + 1; b < interactive.Count; b++)
+                        if (interactive[a].IntersectsWith(interactive[b]))
+                            issues.Add($"交互控件重叠 {interactive[a]} / {interactive[b]}");
+                lines.Add($"{I18n.Codes[li]}  client={form.ClientSize.Width}x{form.ClientSize.Height}  issues={issues.Count}");
+                lines.AddRange(issues);
+            }
+        }
+        try { System.IO.File.WriteAllLines(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layoutcheck.txt"), lines); } catch { }
+        Environment.Exit(0);
+    }
+
     static void SelfTest()
     {
         var log = new List<string>();
@@ -409,7 +462,7 @@ static class Program
         catch (Exception ex) { L("EXCEPTION: " + ex); exit = 2; }
         finally
         {
-            try { System.IO.File.WriteAllLines(@"D:\Workspace\Azeroth\AzerothPocket\selftest.txt", log); } catch { }
+            try { System.IO.File.WriteAllLines(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"selftest.txt"), log); } catch { }
             Environment.Exit(exit);
         }
     }
@@ -419,74 +472,190 @@ sealed class MainForm : Form
 {
     int pid;
     long baseAddr;
-    readonly Label lblStatus, lblBase, lblInfo;
+    int curLang;
+
+    readonly Label lblTitle, lblStatus, lblBase, lblInfo;
+    readonly Label lblGold, lblReroll, lblBanish, hintGold, hintReroll, hintBanish;
     readonly TextBox tbGold, tbReroll, tbBanish;
-    readonly Button btnApply, btnRelocate;
+    readonly Button btnApply, btnRelocate, btnLang;
     readonly CheckBox cbTop;
+    readonly ContextMenuStrip langMenu = new ContextMenuStrip();
     readonly System.Windows.Forms.Timer timer;
-    bool busy;   // 后台定位或写入中，避免并发操作内存
+    bool busy;
+    bool locThreadBusy;
+
+    // 当前状态用 key 保存，切换语言时统一重译
+    string statusKey = "s_detecting";
+    object[] statusArgs = new object[0];
+    System.Drawing.Color statusColor = System.Drawing.Color.Gray;
 
     public MainForm()
     {
-        Text = "艾泽拉斯幸存者 · 局内助手";
-        Width = 430; Height = 360;
+        curLang = I18n.Detect(AppDomain.CurrentDomain.BaseDirectory);
+        Width = 430;              // 宽度保持不变
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 9F);
-        // 窗口图标使用 ApplicationIcon（game_new.ico），不再从游戏 exe 提取旧图标
+        // 窗口图标使用 ApplicationIcon（game_new.ico）
 
-        lblStatus = new Label { Left=20, Top=16, Width=380, Height=22, Text="状态：检测中…", ForeColor=System.Drawing.Color.Gray };
-        lblBase = new Label { Left=20, Top=40, Width=380, Height=20, Text="", ForeColor=System.Drawing.Color.Gray };
-        Controls.Add(lblStatus); Controls.Add(lblBase);
+        lblTitle = new Label { Font = new Font("Microsoft YaHei UI", 9.5F, System.Drawing.FontStyle.Bold) };
+        lblStatus = new Label { ForeColor = System.Drawing.Color.Gray };
+        lblBase = new Label { ForeColor = System.Drawing.Color.Gray };
+        lblInfo = new Label { ForeColor = System.Drawing.Color.DimGray };
 
-        int y = 78;
-        Controls.Add(Row("金币", y, out tbGold, Game.OFF_GOLD));
-        Controls.Add(Row("重抽", y+38, out tbReroll, Game.OFF_REROLL));
-        Controls.Add(Row("放逐", y+76, out tbBanish, Game.OFF_BANISH));
+        lblGold = new Label(); lblReroll = new Label(); lblBanish = new Label();
+        hintGold = new Label { ForeColor = System.Drawing.Color.DimGray };
+        hintReroll = new Label { ForeColor = System.Drawing.Color.DimGray };
+        hintBanish = new Label { ForeColor = System.Drawing.Color.DimGray };
+        tbGold = new TextBox { Text = "0", BackColor = System.Drawing.Color.White };
+        tbReroll = new TextBox { Text = "0", BackColor = System.Drawing.Color.White };
+        tbBanish = new TextBox { Text = "0", BackColor = System.Drawing.Color.White };
 
-        btnApply = new Button { Text="写入数值", Left=20, Top=y+120, Width=170, Height=32 };
-        btnRelocate = new Button { Text="重新定位", Left=210, Top=y+120, Width=190, Height=32 };
-        btnApply.Click += BtnApply_Click;
-        btnRelocate.Click += (_, _) => RelocateAsync();
-        Controls.Add(btnApply); Controls.Add(btnRelocate);
+        btnApply = new Button(); btnRelocate = new Button();
+        btnLang = new Button();   // 右上角语言切换
+        cbTop = new CheckBox();
 
-        cbTop = new CheckBox { Text="窗口置顶（全屏游戏时保持在上层）", Left=20, Top=y+162, Width=380, Height=22 };
-        cbTop.CheckedChanged += (_, _) => TopMost = cbTop.Checked;
-        Controls.Add(cbTop);
+        foreach (Control c in new Control[] {
+            lblTitle, lblStatus, lblBase, lblInfo,
+            lblGold, lblReroll, lblBanish, hintGold, hintReroll, hintBanish,
+            tbGold, tbReroll, tbBanish, btnApply, btnRelocate, btnLang, cbTop }) Controls.Add(c);
 
-        lblInfo = new Label { Left=20, Top=y+192, Width=385, Height=44, ForeColor=System.Drawing.Color.DimGray,
-            Text="数值不再自动刷新：定位后读取一次，改完点「写入数值」直接覆盖内存。\r\n换局后状态栏会提示，点「重新定位」即可。勾选置顶可在全屏游戏上操作。" };
-        Controls.Add(lblInfo);
+        // 语言菜单：各语言以自身名称展示
+        for (int i = 0; i < I18n.Codes.Length; i++)
+        {
+            int idx = i;
+            var item = new ToolStripMenuItem(I18n.Names[i]);
+            item.Click += (_, _) => { curLang = idx; ApplyLanguage(); };
+            langMenu.Items.Add(item);
+        }
+        btnLang.Click += (_, _) => langMenu.Show(btnLang, new System.Drawing.Point(btnLang.Width, btnLang.Height), ToolStripDropDownDirection.BelowLeft);
 
         timer = new System.Windows.Forms.Timer { Interval = 1000 };
         timer.Tick += Timer_Tick;
+
+        btnApply.Click += BtnApply_Click;
+        btnRelocate.Click += (_, _) => RelocateAsync();
+        cbTop.CheckedChanged += (_, _) => TopMost = cbTop.Checked;
+
+        tbGold.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { WriteOne(tbGold, Game.OFF_GOLD, "lbl_gold"); e.SuppressKeyPress = true; } };
+        tbReroll.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { WriteOne(tbReroll, Game.OFF_REROLL, "lbl_reroll"); e.SuppressKeyPress = true; } };
+        tbBanish.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { WriteOne(tbBanish, Game.OFF_BANISH, "lbl_banish"); e.SuppressKeyPress = true; } };
+
         Load += (_, _) => { timer.Start(); RelocateAsync(); };
         FormClosing += (_, _) => timer.Stop();
+
+        ApplyLanguage();
     }
 
-    // 一个输入框 + 提示；输入框始终可编辑，回车写入单项
-    Control Row(string name, int y, out TextBox tb, int off)
+    // ===== i18n 与动态布局 =====
+    public void SetLanguage(int idx)
     {
-        var panel = new Panel { Left=20, Top=y, Width=385, Height=34 };
-        panel.Controls.Add(new Label { Text=name, Left=0, Top=8, Width=44, Height=20 });
-        var box = new TextBox { Left=52, Top=4, Width=110, Height=24, Text="0", BackColor=System.Drawing.Color.White };
-        tb = box;
-        panel.Controls.Add(box);
-        panel.Controls.Add(new Label { Text="← 直接输入，回车写入单项", Left=172, Top=8, Width=210, Height=20, ForeColor=System.Drawing.Color.DimGray });
-        box.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { WriteOne(box, off); e.SuppressKeyPress=true; } };
-        return panel;
+        if (idx < 0 || idx >= I18n.Codes.Length) return;
+        curLang = idx;
+        ApplyLanguage();
     }
 
-    void SetStatus(string text, System.Drawing.Color color)
+    void ApplyLanguage()
     {
-        lblStatus.Text = "状态：" + text;
+        I18n.Current = curLang;
+        Text = I18n.S("title");
+        lblTitle.Text = I18n.S("title");
+        btnLang.Text = I18n.Short[curLang] + " ▾";
+
+        for (int i = 0; i < langMenu.Items.Count; i++)
+            ((ToolStripMenuItem)langMenu.Items[i]).Checked = (i == curLang);
+
+        lblGold.Text = I18n.S("lbl_gold");
+        lblReroll.Text = I18n.S("lbl_reroll");
+        lblBanish.Text = I18n.S("lbl_banish");
+        hintGold.Text = I18n.S("hint_row");
+        hintReroll.Text = I18n.S("hint_row");
+        hintBanish.Text = I18n.S("hint_row");
+        btnApply.Text = I18n.S("btn_apply");
+        btnRelocate.Text = I18n.S("btn_relocate");
+        cbTop.Text = I18n.S("cb_top");
+        lblInfo.Text = I18n.S("info");
+
+        lblStatus.Text = I18n.S("status_prefix") + I18n.S(statusKey, statusArgs);
+        lblStatus.ForeColor = statusColor;
+        Relayout();
+        I18n.Save(AppDomain.CurrentDomain.BaseDirectory, curLang);
+    }
+
+    // 按文本实际测量宽度统一所有列，语言切换后不重叠、不截断
+    void Relayout()
+    {
+        int W = ClientSize.Width;
+        int M = 14, gap = 8, innerW = W - M * 2, rowH = 28;
+        using (var bmp = new System.Drawing.Bitmap(1, 1))
+        using (var g = System.Drawing.Graphics.FromImage(bmp))
+        {
+            Font f = Font;
+            int Measure(string s) => (int)Math.Ceiling(g.MeasureString(s, f).Width);
+
+            int labelW = 0, hintW = 0;
+            foreach (var l in new[] { lblGold, lblReroll, lblBanish })
+                labelW = Math.Max(labelW, Measure(l.Text));
+            foreach (var h in new[] { hintGold, hintReroll, hintBanish })
+                hintW = Math.Max(hintW, Measure(h.Text));
+            labelW = Math.Max(labelW, 56) + 8;
+            hintW = Math.Max(hintW, 100);
+            int tbW = Math.Min(110, Math.Max(80, innerW - labelW - hintW - 16));
+
+            // 顶行：标题 + 右上角语言按钮
+            btnLang.Width = 68; btnLang.Height = 26;
+            btnLang.Left = W - M - btnLang.Width;
+            btnLang.Top = M;
+            lblTitle.Left = M; lblTitle.Top = M + 4;
+            lblTitle.Width = Math.Max(60, btnLang.Left - M - gap);
+            lblTitle.Height = 22;
+
+            int y = M + 32;
+            lblStatus.Left = M; lblStatus.Top = y; lblStatus.Width = innerW; lblStatus.Height = 20; y += 22;
+            lblBase.Left = M; lblBase.Top = y; lblBase.Width = innerW; lblBase.Height = 18; y += 24;
+
+            PutRow(lblGold, tbGold, hintGold, y, M, labelW, tbW, hintW, rowH); y += rowH;
+            PutRow(lblReroll, tbReroll, hintReroll, y, M, labelW, tbW, hintW, rowH); y += rowH;
+            PutRow(lblBanish, tbBanish, hintBanish, y, M, labelW, tbW, hintW, rowH); y += rowH;
+
+            int btnH = 28, btnGap = 10, halfW = (innerW - btnGap) / 2;
+            btnApply.Left = M; btnApply.Top = y; btnApply.Width = halfW; btnApply.Height = btnH;
+            btnRelocate.Left = M + halfW + btnGap; btnRelocate.Top = y;
+            btnRelocate.Width = innerW - halfW - btnGap; btnRelocate.Height = btnH;
+            y += btnH + 12;
+
+            cbTop.Left = M; cbTop.Top = y; cbTop.Width = innerW; cbTop.Height = 22; y += 28;
+
+            lblInfo.Left = M; lblInfo.Top = y; lblInfo.Width = innerW;
+            int infoH = (int)Math.Ceiling(g.MeasureString(lblInfo.Text, f, innerW).Height) + 6;
+            lblInfo.Height = Math.Max(infoH, 40);
+            y += lblInfo.Height;
+
+            ClientSize = new System.Drawing.Size(W, y + M);
+        }
+    }
+
+    static void PutRow(Label lab, TextBox tb, Label right, int y, int m, int labelW, int tbW, int rightW, int rowH)
+    {
+        lab.Left = m; lab.Top = y + (rowH - 20) / 2; lab.Width = labelW; lab.Height = 20;
+        tb.Left = m + labelW + 8; tb.Top = y + (rowH - 23) / 2; tb.Width = tbW; tb.Height = 23;
+        right.Left = tb.Left + tbW + 8;
+        right.Top = y + (rowH - 20) / 2;
+        right.Width = rightW;
+        right.Height = 20;
+    }
+
+    void SetStatus(string key, System.Drawing.Color color, params object[] args)
+    {
+        statusKey = key; statusArgs = args; statusColor = color;
+        lblStatus.Text = I18n.S("status_prefix") + I18n.S(key, args);
         lblStatus.ForeColor = color;
     }
 
     void Log(string msg)
     {
-        try { System.IO.File.AppendAllText(@"D:\Workspace\Azeroth\AzerothPocket\gui.log",
+        try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "gui.log"),
             DateTime.Now.ToString("HH:mm:ss") + " " + msg + "\r\n"); } catch { }
     }
 
@@ -498,39 +667,35 @@ sealed class MainForm : Form
         if (p == 0)
         {
             baseAddr = 0;
-            SetStatus("游戏未运行，请先启动并进入一局", System.Drawing.Color.OrangeRed);
+            SetStatus("s_no_game", System.Drawing.Color.OrangeRed);
             lblBase.Text = "";
             return;
         }
         busy = true;
-        SetStatus("定位中…（扫描内存，约几秒，界面仍可操作）", System.Drawing.Color.DodgerBlue);
+        SetStatus("s_locating", System.Drawing.Color.DodgerBlue);
         System.Threading.Tasks.Task.Run(() =>
         {
             long found = 0; int openFail = 0;
             IntPtr h = Game.Open(p, false);
             if (h == IntPtr.Zero) openFail = 1;
-            else
-            {
-                try { found = Game.Locate(h); }
-                finally { Native.CloseHandle(h); }
-            }
+            else { try { found = Game.Locate(h, null); } finally { Native.CloseHandle(h); } }
             long f = found; int of = openFail; int proc = p;
             BeginInvoke(new Action(() =>
             {
                 busy = false;
-                if (Game.FindPid() == 0) { baseAddr=0; SetStatus("游戏已关闭（等待重开）", System.Drawing.Color.OrangeRed); lblBase.Text=""; return; }
+                if (Game.FindPid() == 0) { baseAddr = 0; SetStatus("s_game_closed", System.Drawing.Color.OrangeRed); lblBase.Text = ""; return; }
                 pid = proc;
-                if (of == 1) { SetStatus("打开进程失败（权限不足？）", System.Drawing.Color.OrangeRed); return; }
+                if (of == 1) { SetStatus("s_open_fail", System.Drawing.Color.OrangeRed); return; }
                 if (f == 0)
                 {
                     baseAddr = 0;
-                    SetStatus("未找到角色，请进入对局后点「重新定位」", System.Drawing.Color.OrangeRed);
+                    SetStatus("s_not_found", System.Drawing.Color.OrangeRed);
                     lblBase.Text = "";
                 }
                 else
                 {
                     baseAddr = f;
-                    SetStatus("已定位，可直接改数值并写入", System.Drawing.Color.ForestGreen);
+                    SetStatus("s_ready", System.Drawing.Color.ForestGreen);
                     lblBase.Text = $"PID={pid}  角色基址 0x{baseAddr:X}";
                     ReadOnce();   // 只读取一次，之后不再自动刷新
                 }
@@ -552,8 +717,7 @@ sealed class MainForm : Form
         finally { Native.CloseHandle(h); }
     }
 
-    // 轻量状态检测：进程存活 + PID 是否变化。
-    // 关键：游戏重开后 PID 变化必须让旧基址作废，否则会一直往旧地址写→「修改不了」。
+    // 轻量状态检测：进程存活 + PID 是否变化
     void CheckState()
     {
         int p = Game.FindPid();
@@ -562,17 +726,16 @@ sealed class MainForm : Form
             if (pid != 0 || baseAddr != 0)
             {
                 pid = 0; baseAddr = 0;
-                SetStatus("游戏未运行（等待启动）", System.Drawing.Color.OrangeRed);
+                SetStatus("s_no_game_wait", System.Drawing.Color.OrangeRed);
                 lblBase.Text = "";
             }
         }
         else if (p != pid && baseAddr != 0)
         {
-            // 游戏重开了：旧地址作废。下次点写入时 DoWrite 会自动重新定位。
             Log($"checkstate: pid {pid}->{p}, clear stale base 0x{baseAddr:X}");
             pid = p; baseAddr = 0;
             lblBase.Text = "";
-            SetStatus("检测到游戏重开，点写入时会自动重新定位", System.Drawing.Color.DodgerBlue);
+            SetStatus("s_restart", System.Drawing.Color.DodgerBlue);
         }
         else pid = p;
     }
@@ -583,18 +746,17 @@ sealed class MainForm : Form
         CheckState();
     }
 
-    // 统一写入入口：确保「进程在 + 基址新鲜」后执行 write(h, base)。
-    // 游戏重开导致 PID 变化、或基址失效时，自动后台重定位，定位成功后重放本次写入。
+    // 统一写入入口：进程在 + 基址新鲜；失效时自动后台重定位并重放写入
     void DoWrite(Action<IntPtr, long> write)
     {
         int p = Game.FindPid();
-        if (p == 0) { baseAddr=0; pid=0; SetStatus("游戏未运行", System.Drawing.Color.OrangeRed); Log("write: game not running"); return; }
+        if (p == 0) { baseAddr = 0; pid = 0; SetStatus("s_no_game_short", System.Drawing.Color.OrangeRed); Log("write: game not running"); return; }
 
         bool needLocate = (p != pid || baseAddr == 0);
         if (!needLocate)
         {
             IntPtr rh = Game.Open(p, false);
-            if (rh == IntPtr.Zero) { SetStatus("无法读取进程（权限不足？）", System.Drawing.Color.OrangeRed); Log("write: open read failed"); return; }
+            if (rh == IntPtr.Zero) { SetStatus("s_read_fail", System.Drawing.Color.OrangeRed); Log("write: open read failed"); return; }
             bool valid = Game.Validate(rh, baseAddr);
             Native.CloseHandle(rh);
             needLocate = !valid;
@@ -604,13 +766,12 @@ sealed class MainForm : Form
         {
             Log($"write: need relocate (curPid={p} oldPid={pid} base=0x{baseAddr:X})");
             baseAddr = 0; pid = p;
-            pendingReplay = write;   // 定位成功后重放本次写入
-            SetStatus("游戏已更换/地址失效，正在重新定位后写入…", System.Drawing.Color.DodgerBlue);
+            pendingReplay = write;
+            SetStatus("s_relocating", System.Drawing.Color.DodgerBlue);
             RelocateThen(p);
-            return;   // 等定位回调重放
+            return;
         }
 
-        // 基址有效，直接写入
         pendingReplay = null;
         ExecWrite(write);
     }
@@ -620,60 +781,59 @@ sealed class MainForm : Form
         int p = Game.FindPid();
         if (p == 0 || baseAddr == 0) return;
         IntPtr h = Game.Open(p, true);
-        if (h == IntPtr.Zero) { SetStatus("无法打开写入句柄（权限不足？）", System.Drawing.Color.OrangeRed); Log("write: open write failed"); return; }
+        if (h == IntPtr.Zero) { SetStatus("s_write_handle_fail", System.Drawing.Color.OrangeRed); Log("write: open write failed"); return; }
         busy = true;
-        try
-        {
-            Log($"write: execute pid={p} base=0x{baseAddr:X}");
-            write(h, baseAddr);
-        }
+        try { Log($"write: execute pid={p} base=0x{baseAddr:X}"); write(h, baseAddr); }
         finally { Native.CloseHandle(h); busy = false; }
     }
 
-    // 后台定位，定位成功后更新 UI 并回调 afterLocate（用于重放写入）
+    Action<IntPtr, long>? pendingReplay;
+
     void RelocateThen(int p)
     {
-        if (locating) return;
-        locating = true;
+        if (locThreadBusy) return;
+        locThreadBusy = true;
         System.Threading.Tasks.Task.Run(() =>
         {
             long found = 0; int fail = 0;
             IntPtr h = Game.Open(p, false);
             if (h == IntPtr.Zero) fail = 1;
-            else { try { found = Game.Locate(h); } finally { Native.CloseHandle(h); } }
+            else { try { found = Game.Locate(h, null); } finally { Native.CloseHandle(h); } }
             long f = found; int ff = fail; int proc = p;
             BeginInvoke(new Action(() =>
             {
-                locating = false;
+                locThreadBusy = false;
                 Log($"relocate: pid={proc} found=0x{f:X} fail={ff}");
-                if (f == 0) { SetStatus("定位失败：请先进入对局，再点写入", System.Drawing.Color.OrangeRed); return; }
+                if (f == 0) { SetStatus("s_relocate_fail", System.Drawing.Color.OrangeRed); return; }
                 pid = proc; baseAddr = f;
                 lblBase.Text = $"PID={pid}  角色基址 0x{baseAddr:X}";
-                SetStatus("已重新定位，正在写入…", System.Drawing.Color.ForestGreen);
-                // 定位成功后重放写入
+                SetStatus("s_relocated_writing", System.Drawing.Color.ForestGreen);
                 if (pendingReplay != null) { var a = pendingReplay; pendingReplay = null; ExecWrite(a); }
             }));
         });
     }
-    bool locating;
-    Action<IntPtr, long>? pendingReplay;
 
-    void WriteOne(TextBox tb, int off)
+    void WriteOne(TextBox tb, int off, string labelKey)
     {
-        if (!TryParse(tb.Text, out int val)) { SetStatus("请输入有效整数", System.Drawing.Color.OrangeRed); return; }
+        int val;
+        if (!int.TryParse(tb.Text.Trim(), out val))
+        { SetStatus("s_invalid_int", System.Drawing.Color.OrangeRed, I18n.S(labelKey)); return; }
         DoWrite((h, b) =>
         {
             bool ok = Game.Write(h, b + off, BitConverter.GetBytes(val));
             int back = Game.ReadI32(h, b, off);
-            SetStatus(ok && back == val ? $"已写入 {val}" : $"写入未生效（回读={back}），请进对局后重试",
-                ok && back == val ? System.Drawing.Color.ForestGreen : System.Drawing.Color.OrangeRed);
+            SetStatus(ok && back == val ? "s_written_one" : "s_written_one_fail",
+                ok && back == val ? System.Drawing.Color.ForestGreen : System.Drawing.Color.OrangeRed,
+                ok && back == val ? val.ToString() : back.ToString());
         });
     }
 
     void BtnApply_Click(object? sender, EventArgs e)
     {
-        if (!TryParse(tbGold.Text, out int gold) || !TryParse(tbReroll.Text, out int reroll) || !TryParse(tbBanish.Text, out int banish))
-        { SetStatus("三个框都需要是有效整数", System.Drawing.Color.OrangeRed); return; }
+        if (!int.TryParse(tbGold.Text.Trim(), out int gold)
+            || !int.TryParse(tbReroll.Text.Trim(), out int reroll)
+            || !int.TryParse(tbBanish.Text.Trim(), out int banish))
+        { SetStatus("s_invalid_all", System.Drawing.Color.OrangeRed); return; }
         DoWrite((h, b) =>
         {
             bool g = Game.Write(h, b + Game.OFF_GOLD, BitConverter.GetBytes(gold));
@@ -683,10 +843,9 @@ sealed class MainForm : Form
             int br = Game.ReadI32(h, b, Game.OFF_REROLL);
             int bx = Game.ReadI32(h, b, Game.OFF_BANISH);
             bool all = g && r && bb2 && bg == gold && br == reroll && bx == banish;
-            SetStatus(all ? "已写入三项" : $"写入未生效（回读 {bg}/{br}/{bx}），请进对局后重试",
-                all ? System.Drawing.Color.ForestGreen : System.Drawing.Color.OrangeRed);
+            SetStatus(all ? "s_written_all" : "s_written_all_fail",
+                all ? System.Drawing.Color.ForestGreen : System.Drawing.Color.OrangeRed,
+                bg, br, bx);
         });
     }
-
-    static bool TryParse(string? s, out int v) => int.TryParse(s?.Trim(), out v);
 }

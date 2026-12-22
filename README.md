@@ -1,124 +1,120 @@
-# 艾泽拉斯幸存者 · 局内助手（AzerothPocket）
+# AzerothPocket V1.1 — In-Game Helper for Azeroth Survivors
 
-一个小巧（约 430 KB）、无需安装、双击即用的局内内存助手。  
-只做三件事：**改金币、改重抽次数、改放逐次数**。
+**Language / 语言 / Idioma / Język / 言語:**  
+**English** · [简体中文](README.zh-CN.md) · [Português (BR)](README.pt-BR.md) · [Polski](README.pl.md) · [日本語](README.ja.md)
 
----
+> **Important — Scope & Restrictions:** **Co-op mode is NOT supported.** To avoid affecting game balance, this tool is intended **only for local, single-player gear farming, save experimentation and skill testing**. Do not use it in co-op sessions or any mode shared with other players.
 
-## 支持的游戏版本
-
-| 项目        | 说明                                     |
-| --------- | -------------------------------------- |
-| 游戏        | 艾泽拉斯幸存者（Azeroth Survivors）             |
-| **已验证版本** | **v0.148.0**（Windows x64）              |
-| 运行环境      | Windows 10/11 x64，需 .NET 10 运行时（或随包自带） |
-| 其他版本      | 未验证；游戏更新后字段偏移或角色结构可能变化，需重新定位           |
-
-> 游戏更新后若功能失效，通常是字段偏移或角色结构变化导致，需要重新定位字段。
-
-
+A tiny (~170 KB), single-file, double-click-to-run in-game memory helper. It does only three things: **edit Gold, Reroll count, and Banish count**.
 
 ---
 
-## 功能
+## Supported Game & Runtime
 
-- **金币**：输入数值，直接覆盖写入
-- **重抽次数**：技能/装备的重抽共用此值
-- **放逐次数**
-- **窗口置顶**：全屏游戏时勾选后可保持助手在上层，方便切换点击
-- **重新定位**：一键重新扫描游戏进程中的当前角色
-- **单项写入**：在任意输入框按回车，只写这一项
-
-特性：
-
-- **自动重定位**：写入时若发现游戏重开（进程号变化）或角色地址失效，会自动重新定位后重放本次写入
-- **回读校验**：写入后立即回读确认，成功/失败都只显示在状态栏，不弹窗打断游戏
+| Item | Detail |
+| --- | --- |
+| Game | Azeroth Survivors (by Aethus, `wow.aethus.pl`) |
+| **Verified version** | **v0.148.0 (Windows x64)** |
+| OS | Windows 10 / 11 x64 |
+| Runtime | **.NET Framework 4.8 (built into Windows)** — no .NET 10 / runtime installation needed |
+| Other game versions | Untested; game updates may change field offsets or the character layout and require re-locating |
 
 ---
 
-## 使用方法
+## Features
 
-1. 先启动游戏并**进入一局**（角色结构在对局中才会出现）。
-2. 双击 `AzerothPocket.exe` 打开助手。勾选"窗口置顶"便于全屏时操作。
-3. 等待状态栏变绿显示 **"已定位，可直接改数值并写入"**。
-   - 若提示"定位中"，稍等几秒。
-   - 若提示"未找到角色，请进入对局后点「重新定位」"，进局后点一下"重新定位"。
-4. 在对应输入框填入想要的数值：
-   - 点 **"写入数值"** 一次写入全部三项；
-   - 或在某个输入框按 **回车** 只写这一项。
-5. 看状态栏确认："已写入三项" 即成功；若显示回读值不一致，按下面"写入失败怎么办"处理。
-
----
-
-## 写入失败怎么办（重要）
-
-如果状态栏显示写入未生效、数值没有真正改变，多数原因是**定位到了错误的角色结构**（游戏内存里可能同时存在多个通过校验的角色结构，其中一些是上一局或测试留下的废弃残留）。
-
-处理方法：
-
-1. **让游戏弹出技能选择或装备选择页面**（升级时的三选一界面）。
-2. 在助手里点一下 **"重新定位"**，等状态栏重新变绿。
-3. 回到输入框，**再次点击"写入数值"**。
-
-在技能/装备选择页面重新定位，能让助手锁定当前真正活跃的那个角色结构，避免再次选中错误的角色（表现为 PID/基址指向了废弃角色，写入回读正确但游戏里数值纹丝不动）。
-
-> 换职业、重开游戏或换局后，也建议按上述方式重新定位一次再写入。
+- **Gold** — overwrite with any integer
+- **Reroll count** — shared by skill and equipment rerolls
+- **Banish count**
+- **Double-click to run** — no installer, no extra runtime
+- **Always on top** — keep the helper above a fullscreen game
+- **Relocate** — manually rescan the current character in game memory
+- **Single-field write** — press Enter inside any input box to write just that field
+- **Write all** — click *Apply Values* to write all three at once
+- **Auto re-locate** — if the game restarted (PID changed) or the character address became stale, the helper re-locates automatically and replays the pending write
+- **Readback verification** — every write is read back to confirm; results appear in the status bar only, no popups interrupting the game
+- **5 languages** — English, 简体中文, Português (BR), Polski, 日本語; switch from the top-right language button, or let first launch detect your system UI language (defaults to English)
 
 ---
 
-## 故障排查
+## How to Use
 
-| 现象              | 处理                            |
-| --------------- | ----------------------------- |
-| 状态栏"游戏未运行/已关闭"  | 先启动游戏并进入对局                    |
-| 一直"定位中"         | 首次扫描全内存约几秒，稍候；若长时间不动，点"重新定位"  |
-| "打开进程失败（权限不足？）" | 以管理员身份运行助手                    |
-| 写入显示成功但游戏无变化    | 按上面"写入失败怎么办"，在技能/装备选择页重新定位后重写 |
-| 界面卡住            | 关闭重开助手                        |
-
-日志文件：`AzerothPocket\gui.log`（记录定位和写入过程，反馈问题时附上）。
+1. Start the game and **enter a run** (the character structure only exists during a run).
+2. Double-click `AzerothPocket.exe`. Tick *Always on top* if you play fullscreen.
+3. Wait for the status bar to turn green: **"Located. Edit values and click Apply."**
+   - If it says "Locating…", wait a few seconds.
+   - If it says "Character not found…", enter a run and click *Relocate*.
+4. Enter the values you want:
+   - Click **Apply Values** to write all three fields, or
+   - Press **Enter** in a single input box to write only that field.
+5. Check the status bar: *"Applied all three"* means success. If the readback value differs, see below.
 
 ---
 
-## 技术说明（供维护）
+## If a Write Does Not Take Effect
 
-字段偏移均相对角色结构基址（基于 v0.148.0 实测）：
+Usually this means the helper locked onto the wrong character structure (game memory can hold several structures that pass validation, including leftovers from a previous run).
 
-| 字段 | 偏移       | 备注                                     |
-| -- | -------- | -------------------------------------- |
-| 等级 | `0x4D8`  | 用于校验                                   |
-| 金币 | `0x4F0`  | 可写                                     |
-| 重抽 | `0x5A4`  | 可写，技能/装备共用                             |
-| 放逐 | `0x14F4` | 可写。**注意 `0xBE0` 是"画面值+1"的派生显示字段，写它无效** |
+1. **Bring up the skill choice or equipment choice screen** (the three-choice upgrade screen).
+2. Click **Relocate** in the helper and wait for the status bar to turn green.
+3. Go back to the input boxes and **click Apply Values again**.
 
-- 角色结构通过 AOB 特征（`1.0, 0.0, 1.0, 1.0, [36 bytes], -1.0`）扫描定位。
-- 内存中可能有多个通过校验的候选；按**最高地址**挑选当前活跃角色（真角色在游戏主堆高地址区，废弃结构在低地址区）。
-- 放逐字段由差分实测确认：写入 8 后点击一次变 7。
+Re-locating on the skill/equipment choice screen makes the helper lock onto the currently active character structure, avoiding a stale one (symptom: PID/base points to a discarded character, readback matches but the game does not change).
 
-源码：`Program.cs`（单文件 WinForms 程序），项目文件 `AzerothPocket.csproj`。
+> Re-locating once before writing is also recommended after switching class, restarting the game, or starting a new run.
 
-自行编译：
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| "Game not running" / "Game closed" | Start the game and enter a run |
+| Stuck on "Locating…" | First full-memory scan takes a few seconds; if it never finishes, click *Relocate* |
+| "Cannot open process (permission denied?)" | Run the helper as Administrator |
+| Write reports success but the game does not change | See *If a Write Does Not Take Effect*: re-locate on the skill/equipment choice screen and write again |
+| Window freezes | Close and reopen the helper |
+
+Log file: `gui.log` next to the executable (records locating and writes; attach it when reporting an issue).  
+Language preference is saved in `lang.txt` next to the executable.
+
+---
+
+## Technical Notes (for maintainers)
+
+All offsets are relative to the character structure base (measured on v0.148.0):
+
+| Field | Offset | Note |
+| --- | --- | --- |
+| Level | `0x4D8` | used for validation |
+| Gold | `0x4F0` | writable |
+| Reroll | `0x5A4` | writable, shared by skills/equipment |
+| Banish | `0x14F4` | writable. **`0xBE0` is a derived "display value + 1" field — writing it has no effect** |
+
+- The character structure is located via an AOB signature (`1.0, 0.0, 1.0, 1.0, [36 bytes], -1.0`).
+- Multiple candidates may pass validation; the **highest address** is chosen as the active character (the live character sits in the high main heap; discarded structures sit lower).
+- The Banish offset was confirmed by differential testing: writing 8 then clicking Banish once changes it to 7.
+- Source: `Program.cs` (WinForms) + `I18n.cs` (language table), project `AzerothPocket.csproj` targeting `net48`.
+
+Build (Windows, .NET SDK):
 
 ```bash
-dotnet publish AzerothPocket.csproj -c Release -o publish
+dotnet build AzerothPocket.csproj -c Release
 ```
 
-产物：`publish\AzerothPocket.exe`（单文件，约 430 KB）。
+Output: `bin\Release\net48\AzerothPocket.exe` (single standalone exe).
 
 ---
 
-## 来源与致谢
+## Credits
 
-本项目参考了原作者的修改器实现：
+Based on the original trainer by **Ffive55**:  
+[github.com/Ffive55/azeroth-survivors-trainer](https://github.com/Ffive55/azeroth-survivors-trainer) (supports game 0.119.0 / build 77b20bb3).
 
-- 原作者：**Ffive55**
-- 原项目：[github.com/Ffive55/azeroth-survivors-trainer](https://github.com/Ffive55/azeroth-survivors-trainer)
-- 原项目支持版本：**v3.3.1 / 游戏 Azeroth Survivors 0.119.0（构建 77b20bb3）**
-
-本工具（AzerothPocket）是针对游戏 **0.148.0** 的轻量重制，仅保留金币/重抽/放逐三项局内改写功能，字段偏移与定位逻辑均按 0.148.0 重新实测。感谢原作者的开源工作。
+AzerothPocket is a lightweight rework for game **0.148.0**, keeping only the three in-run resource fields; offsets and locating logic were re-measured from scratch. Thanks to Ffive55 for the original open-source work.
 
 ---
 
-## 免责声明
+## Disclaimer
 
-本项目仅用于个人学习与本地游戏调试，请勿用于破坏线上游戏公平性或任何违反游戏服务条款的用途。
+For personal learning and local single-player use only. **Not for co-op mode.** Do not use it to disrupt online fairness or violate any game terms of service.
