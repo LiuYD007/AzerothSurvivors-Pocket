@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
@@ -109,6 +110,9 @@ static class Game
     // 放逐真字段 0x14F4：实测写入8→点击变7 确认。0xBE0 只是"画面值+1"的派生显示字段，写它无效。
     public const int OFF_GOLD = 0x4F0, OFF_REROLL = 0x5A4, OFF_BANISH = 0x14F4;
     public const int OFF_LEVEL = 0x4D8, OFF_XP = 0x4DC, OFF_HP = 0x4E0, OFF_MAXHP = 0x540, OFF_DMG = 0x544;
+    // V1.1 持续写入字段（float，实测）：伤害累积 0x544 / 每秒回血 0x568 / 幸运 0x570
+    public const int OFF_REGEN = 0x568, OFF_LUCK = 0x570;
+    public const int OFF_CDR = 0x548; // 全局技能冷却系数（float）：CD秒 ≈ 0x548 × 84，由装备汇总派生，需持续写覆盖
     public const int ANCH_48C = 0x48C, ANCH_494 = 0x494, ANCH_4C0 = 0x4C0;
 
     // AOB: 1.0, 0.0, 1.0, 1.0, [36 bytes], -1.0  (pattern 起点 = base + 0x48C)
@@ -153,15 +157,16 @@ static class Game
                 long patternAddr = start + i;
                 long baseAddr = patternAddr - ANCH_48C;
                 if (baseAddr < 0x10000) continue;
-                // 校验
+                // 校验：只用不受持续写入影响的结构字段。
+                // HP/金币/伤害都是用户可写字段，写完会超出"自然范围"，不能当定位判据，
+                // 否则一次自动回血(写1000万)就会让活跃角色被过滤 → 找不到角色。
                 int lv = I32(h, baseAddr + OFF_LEVEL);
                 int xp = I32(h, baseAddr + OFF_XP);
-                int gold = I32(h, baseAddr + OFF_GOLD);
-                float hp = F32(h, baseAddr + OFF_HP);
+                int gold = I32(h, baseAddr + OFF_GOLD);   // 仅用于日志/排序，不参与校验
                 float mh = F32(h, baseAddr + OFF_MAXHP);
-                float dmg = F32(h, baseAddr + OFF_DMG);
-                if (!(Good(lv,1,200) && Good(xp,0,1_000_000_000) && Good(gold,0,2_000_000_000)
-                      && Good(hp,0,5_000_000) && Good(mh,10,5_000_000) && Good(dmg,0,100_000))) continue;
+                // MaxHP 不设 1e8 上限：V1.1.A 固定写 10 亿生命，低上限会判活跃角色失效→反复全内存重定位。
+                // 锚点 + AOB 已足够唯一，这里只排除明显损坏的值（NaN / 非正数）。
+                if (!(Good(lv,1,200) && Good(xp,0,1_000_000_000) && Good(mh,1,1e20f))) continue;
                 float a = F32(h, baseAddr + ANCH_48C), bb = F32(h, baseAddr + ANCH_494), c = F32(h, baseAddr + ANCH_4C0);
                 if (!(Math.Abs(a-1f)<0.001f && Math.Abs(bb-1f)<0.001f && Math.Abs(c+1f)<0.001f)) continue;
                 log?.Invoke($"候选 base=0x{baseAddr:X} lv={lv} xp={xp} gold={gold}");
@@ -180,15 +185,17 @@ static class Game
     }
 
     public static int ReadI32(IntPtr h, long baseAddr, int off) => I32(h, baseAddr + off);
+    public static float ReadF32(IntPtr h, long baseAddr, int off) => F32(h, baseAddr + off);
 
     // 快速校验已定位的角色地址是否仍有效（换局后失效）
     public static bool Validate(IntPtr h, long b)
     {
         if (b < 0x10000) return false;
-        int lv = I32(h, b + OFF_LEVEL), xp = I32(h, b + OFF_XP), gold = I32(h, b + OFF_GOLD);
-        float hp = F32(h, b + OFF_HP), mh = F32(h, b + OFF_MAXHP), dmg = F32(h, b + OFF_DMG);
-        if (!(Good(lv,1,200) && Good(xp,0,1_000_000_000) && Good(gold,0,2_000_000_000)
-              && Good(hp,0,5_000_000) && Good(mh,10,5_000_000) && Good(dmg,0,100_000))) return false;
+        int lv = I32(h, b + OFF_LEVEL), xp = I32(h, b + OFF_XP);
+        float mh = F32(h, b + OFF_MAXHP);
+        // 只校验不受写入影响的结构字段；HP/金币/伤害会被工具改写，不参与有效性判断。
+        // 否则自动回血写入 10 亿后，Validate 判失效 → 反复全内存重定位 → 卡顿 + "找不到角色"。
+        if (!(Good(lv,1,200) && Good(xp,0,1_000_000_000) && Good(mh,1,1e20f))) return false;
         float a = F32(h, b + ANCH_48C), bb = F32(h, b + ANCH_494), c = F32(h, b + ANCH_4C0);
         return Math.Abs(a-1f)<0.001f && Math.Abs(bb-1f)<0.001f && Math.Abs(c+1f)<0.001f;
     }
@@ -234,12 +241,75 @@ static class Program
         }
         if (args.Length > 0 && args[0] == "--layoutcheck")
         {
+            I18n.SuppressSave = true;
             LayoutCheck();
             return;
         }
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new MainForm());
+        if (args.Length > 0 && args[0] == "--netcheck")
+        {
+            Console.WriteLine(CheckNet48(out string d) ? "NET48_OK " + d : "NET48_MISSING " + d);
+            return;
+        }
+        // 首次启动（无 lang.txt）按系统语言/区域决定默认语言并记住；之后以用户手动选择为准
+        string langFile = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "lang.txt");
+        if (!System.IO.File.Exists(langFile)) I18n.Save(AppDomain.CurrentDomain.BaseDirectory, I18n.DetectBySystem());
+
+        // 启动前检测 .NET Framework 4.8（Release >= 528040），缺失/损坏时提示安装或修复
+        if (!CheckNet48(out string detail)) { ShowNet48Dialog(detail); return; }
+        try
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new MainForm());
+        }
+        catch (Exception ex)
+        {
+            ShowNet48Dialog("启动异常：" + ex.GetType().Name + " - " + ex.Message);
+        }
+    }
+
+    static bool CheckNet48(out string detail)
+    {
+        const int RELEASE_48 = 528040; // .NET Framework 4.8 (Win10 1903+ / Win11)
+        try
+        {
+            const string sub = @"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full";
+            using var base64 = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+            using var base32 = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry32);
+            using var key = base64.OpenSubKey(sub) ?? base32.OpenSubKey(sub);
+            int release = key != null ? Convert.ToInt32(key.GetValue("Release", 0)) : 0;
+            int install = key != null ? Convert.ToInt32(key.GetValue("Install", 0)) : 0;
+            detail = $"Release={release}, Install={install}";
+            return install == 1 && release >= RELEASE_48;
+        }
+        catch (Exception ex)
+        {
+            detail = ex.Message;
+            return false;
+        }
+    }
+
+    static void ShowNet48Dialog(string detail)
+    {
+        string msg =
+            "助手需要 Microsoft .NET Framework 4.8 才能运行，当前环境未检测到或版本过低。\r\n" +
+            "请安装或修复 .NET Framework 4.8 后重新打开助手。\r\n\r\n" +
+            "This tool requires Microsoft .NET Framework 4.8.\r\n" +
+            "Please install or repair it, then run the tool again.\r\n\r\n" +
+            "检测信息 / Details: " + detail;
+        try
+        {
+            System.IO.File.WriteAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "startup.log"),
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" + msg + "\r\n");
+        }
+        catch { }
+        var res = MessageBox.Show(msg + "\r\n\r\n是否打开 .NET Framework 4.8 官方下载页？",
+            "缺少 .NET Framework 4.8", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+        if (res == DialogResult.Yes)
+        {
+            try { Process.Start(new ProcessStartInfo("https://dotnet.microsoft.com/zh-cn/download/dotnet-framework/net48") { UseShellExecute = true }); }
+            catch { }
+        }
     }
 
     // 写入链路闭环验证：定位 -> 写三项测试值 -> 回读
@@ -346,6 +416,69 @@ static class Program
         }
     }
 
+    // 布局自检：遍历全部语言，检查控件是否越界、文本是否超出宽度、同行控件是否重叠
+    static void LayoutCheck()
+    {
+        var lines = new System.Collections.Generic.List<string>();
+        try
+        {
+            var f = new MainForm();
+            var fld = typeof(MainForm).GetField("curLang", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var apply = typeof(MainForm).GetMethod("ApplyLanguage", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            using (var bmp = new System.Drawing.Bitmap(1, 1))
+            using (var g = System.Drawing.Graphics.FromImage(bmp))
+            {
+                for (int i = 0; i < I18n.Codes.Length; i++)
+                {
+                    fld!.SetValue(f, i);
+                    apply!.Invoke(f, null);
+                    int W = f.ClientSize.Width, H = f.ClientSize.Height;
+                    var issues = new System.Collections.Generic.List<string>();
+                    foreach (Control c in f.Controls)
+                    {
+                        if (c.Left < 0 || c.Top < 0 || c.Right > W || c.Bottom > H)
+                            issues.Add($"越界 {c.GetType().Name} '{c.Text}' ({c.Left},{c.Top},{c.Right},{c.Bottom}) 窗体 {W}x{H}");
+                        if (c is Label || c is Button || c is CheckBox)
+                        {
+                            string t = c.Text ?? "";
+                            if (t.Contains("\r\n") || c.Name == "lblInfo")
+                            {
+                                // 多行说明标签：按实际宽度测量换行后的高度
+                                float th = g.MeasureString(t, c.Font, c.Width).Height;
+                                if (th > c.Height + 1)
+                                    issues.Add($"高度不足 {c.GetType().Name} 需要 {th:F0}px 实有 {c.Height}px");
+                            }
+                            else
+                            {
+                                float tw = g.MeasureString(t, c.Font).Width;
+                                if (tw > c.Width + 1)
+                                    issues.Add($"截断 {c.GetType().Name} '{t}' 需要 {tw:F0}px 实有 {c.Width}px");
+                            }
+                        }
+                    }
+                    // 同行水平重叠检测
+                    var cs = new System.Collections.Generic.List<Control>();
+                    foreach (Control c in f.Controls) cs.Add(c);
+                    for (int a = 0; a < cs.Count; a++)
+                        for (int b = a + 1; b < cs.Count; b++)
+                        {
+                            var x = cs[a]; var y = cs[b];
+                            bool vOverlap = x.Top < y.Bottom && y.Top < x.Bottom;
+                            bool hOverlap = x.Left < y.Right && y.Left < x.Right;
+                            if (vOverlap && hOverlap)
+                                issues.Add($"重叠 '{x.Text}' 与 '{y.Text}'");
+                        }
+                    lines.Add($"{I18n.Codes[i]} ({I18n.Names[i]}): 窗体 {W}x{H}, 问题 {issues.Count}");
+                    foreach (var s in issues) lines.Add("  " + s);
+                }
+            }
+            f.Dispose();
+        }
+        catch (Exception ex) { lines.Add("EXCEPTION " + ex); }
+        try { System.IO.File.WriteAllLines(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layoutcheck.txt"), lines); } catch { }
+        foreach (var l in lines) Console.WriteLine(l);
+    }
+
     // 把 PNG 转成多尺寸 ICO（16/32/48/64/128/256），并覆盖右下角 AI 水印
     static void MakeIcon(string pngPath, string icoPath)
     {
@@ -383,53 +516,6 @@ static class Program
         }
         foreach (var img in images) w.Write(img);
         Console.Error.WriteLine($"ICON_MADE {icoPath} sizes={string.Join(",", sizes)}");
-    }
-
-    // 遍历全部语言做布局自检：越界、截断、多行高度、交互控件重叠
-    static void LayoutCheck()
-    {
-        var lines = new List<string>();
-        var form = new MainForm();
-        using (var bmp = new System.Drawing.Bitmap(1, 1))
-        using (var g = System.Drawing.Graphics.FromImage(bmp))
-        {
-            for (int li = 0; li < I18n.Codes.Length; li++)
-            {
-                form.SetLanguage(li);
-                var issues = new List<string>();
-                var interactive = new List<System.Drawing.Rectangle>();
-                foreach (Control c in form.Controls)
-                {
-                    var r = c.Bounds;
-                    if (r.Left < 0 || r.Top < 0 || r.Right > form.ClientSize.Width + 1 || r.Bottom > form.ClientSize.Height + 1)
-                        issues.Add($"越界 {c.GetType().Name} '{c.Text}' {r}");
-                    if (c is Label || c is Button || c is CheckBox)
-                    {
-                        var parts = (c.Text ?? "").Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
-                        float maxW = 0, needH = 0;
-                        foreach (var part in parts)
-                        {
-                            maxW = Math.Max(maxW, g.MeasureString(part, c.Font).Width);
-                            needH += g.MeasureString(string.IsNullOrEmpty(part) ? " " : part, c.Font, Math.Max(1, c.Width)).Height;
-                        }
-                        if (maxW > c.Width + 1 && parts.Length == 1)
-                            issues.Add($"截断 {c.GetType().Name} '{c.Text}' 需要 {maxW:F0}px 实有 {c.Width}px");
-                        if (needH > c.Height + 3)
-                            issues.Add($"高度不足 {c.GetType().Name} '{c.Text}' 需要 {needH:F0}px 实有 {c.Height}px");
-                    }
-                    if (c is TextBox || c is Button || c is CheckBox)
-                        interactive.Add(r);
-                }
-                for (int a = 0; a < interactive.Count; a++)
-                    for (int b = a + 1; b < interactive.Count; b++)
-                        if (interactive[a].IntersectsWith(interactive[b]))
-                            issues.Add($"交互控件重叠 {interactive[a]} / {interactive[b]}");
-                lines.Add($"{I18n.Codes[li]}  client={form.ClientSize.Width}x{form.ClientSize.Height}  issues={issues.Count}");
-                lines.AddRange(issues);
-            }
-        }
-        try { System.IO.File.WriteAllLines(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layoutcheck.txt"), lines); } catch { }
-        Environment.Exit(0);
     }
 
     static void SelfTest()
@@ -474,88 +560,146 @@ sealed class MainForm : Form
     long baseAddr;
     int curLang;
 
-    readonly Label lblTitle, lblStatus, lblBase, lblInfo;
-    readonly Label lblGold, lblReroll, lblBanish, hintGold, hintReroll, hintBanish;
-    readonly TextBox tbGold, tbReroll, tbBanish;
-    readonly Button btnApply, btnRelocate, btnLang;
-    readonly CheckBox cbTop;
+    readonly Label lblTitle, lblStatus, lblTip, lblBase, lblInfo, lblSec, lblWState, lblMs;
+    readonly Label lblInfGold, lblInfReroll, lblInfBanish, lblHp, lblLuck, lblDmg, lblCdr, lblInterval;
+    readonly TextBox tbInterval;
+    readonly ComboBox cmbLuck, cmbDmg, cmbCdr;
+    readonly Button btnRelocate, btnLang;
+    readonly CheckBox cbTop, cbInfGold, cbInfReroll, cbInfBanish, cbHp, cbLuck, cbDmg, cbCdr;
     readonly ContextMenuStrip langMenu = new ContextMenuStrip();
-    readonly System.Windows.Forms.Timer timer;
+    readonly System.Windows.Forms.Timer timer;      // 状态检测（1s）
+    readonly System.Windows.Forms.Timer writeTimer; // 持续写入（间隔可调）
     bool busy;
-    bool locThreadBusy;
 
     // 当前状态用 key 保存，切换语言时统一重译
     string statusKey = "s_detecting";
     object[] statusArgs = new object[0];
     System.Drawing.Color statusColor = System.Drawing.Color.Gray;
 
+    // 固定/预设目标值（由 UI 线程更新，写入 timer 读取）
+    static readonly byte[] FIXED_GOLD = BitConverter.GetBytes(4_000_000_000u); // 40 亿（uint32 四字节）
+    const int FIXED_REROLL = 99, FIXED_BANISH = 99;
+    const float FIXED_HP = 1_000_000_000f;                       // 10 亿生命（HP 与 MaxHP 同步）
+    static readonly float[] LUCK_PRESETS = { 1f, 10f, 100f };    // 100% / 1000% / 10000%
+    static readonly float[] DMG_PRESCALE = { 100f, 1e4f, 1e8f, 1e12f }; // 百倍 / 万倍 / 亿倍 / 万亿倍（相对启用瞬间自然基准）
+    // 冷却档位：-20% / -40% / -60% / -80% / MAX(-100%)，即 CD 缩到自然值的 80% / 60% / 40% / 20% / 0
+    // 0x548 与 CD 秒数成正比（CD秒 ≈ 0x548 × 84），故写 自然基准 × 保留系数 即等比缩减 CD；MAX 写 0 触发游戏 0.2s 硬下限
+    static readonly float[] CDR_RETAIN = { 0.8f, 0.6f, 0.4f, 0.2f, 0f };
+
+    volatile float valLuck = 1f, valDmg = 100f, valCdr = CDR_RETAIN[0];
+    // 默认全部关闭，助手启动后不写入任何内存
+    volatile bool onInfGold = false, onInfReroll = false, onInfBanish = false;
+    volatile bool onHp = false, onLuck = false, onDmg = false, onCdr = false;
+    float dmgBase = 0f; // 启用伤害开关瞬间记录的自然伤害基准，换局/重定位时清空重抓
+    float cdrBase = 0f; // 启用冷却开关瞬间记录的自然冷却系数，换局/重定位时清空重抓
+    int validateTick = 0;
+
+    // 持续写入缓存：复用写句柄，避免 every tick 都枚举进程+Open/Close（全内存扫描时会很卡）
+    IntPtr writeHandle = IntPtr.Zero;
+    int writeHandlePid = 0;
+    void EnsureWriteHandle()
+    {
+        if (writeHandle != IntPtr.Zero && writeHandlePid == pid) return;
+        if (writeHandle != IntPtr.Zero) { Native.CloseHandle(writeHandle); writeHandle = IntPtr.Zero; }
+        writeHandle = Game.Open(pid, true);
+        writeHandlePid = pid;
+    }
+
+    static TextBox NewBox(string text)
+    {
+        return new TextBox { Text = text, BackColor = System.Drawing.Color.White };
+    }
+    static Label NewHint()
+    {
+        return new Label { Text = "↵", ForeColor = System.Drawing.Color.DimGray };
+    }
+    static ComboBox NewCombo()
+    {
+        return new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, BackColor = System.Drawing.Color.White };
+    }
+    static void FillCombo(ComboBox cb, string[] items, int keep)
+    {
+        cb.Items.Clear();
+        foreach (var s in items) cb.Items.Add(s);
+        cb.SelectedIndex = keep >= 0 && keep < items.Length ? keep : 0;
+    }
+
     public MainForm()
     {
         curLang = I18n.Detect(AppDomain.CurrentDomain.BaseDirectory);
-        Width = 430;              // 宽度保持不变
+        Width = 416;              // 一行一个功能，窄窗体即可容纳最长语言标签
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 9F);
-        // 窗口图标使用 ApplicationIcon（game_new.ico）
 
         lblTitle = new Label { Font = new Font("Microsoft YaHei UI", 9.5F, System.Drawing.FontStyle.Bold) };
         lblStatus = new Label { ForeColor = System.Drawing.Color.Gray };
+        lblTip = new Label { Name = "lblTip", Font = new Font("Microsoft YaHei UI", 8F), ForeColor = System.Drawing.Color.DimGray };
         lblBase = new Label { ForeColor = System.Drawing.Color.Gray };
-        lblInfo = new Label { ForeColor = System.Drawing.Color.DimGray };
+        lblSec = new Label { ForeColor = System.Drawing.Color.DimGray };
+        lblWState = new Label { ForeColor = System.Drawing.Color.Gray };
+        lblInfo = new Label { Name = "lblInfo", ForeColor = System.Drawing.Color.DimGray };
+        lblMs = new Label { Text = "ms", ForeColor = System.Drawing.Color.DimGray };
 
-        lblGold = new Label(); lblReroll = new Label(); lblBanish = new Label();
-        hintGold = new Label { ForeColor = System.Drawing.Color.DimGray };
-        hintReroll = new Label { ForeColor = System.Drawing.Color.DimGray };
-        hintBanish = new Label { ForeColor = System.Drawing.Color.DimGray };
-        tbGold = new TextBox { Text = "0", BackColor = System.Drawing.Color.White };
-        tbReroll = new TextBox { Text = "0", BackColor = System.Drawing.Color.White };
-        tbBanish = new TextBox { Text = "0", BackColor = System.Drawing.Color.White };
+        lblInfGold = new Label(); lblInfReroll = new Label(); lblInfBanish = new Label();
+        lblHp = new Label(); lblLuck = new Label(); lblDmg = new Label();
+        lblCdr = new Label(); lblInterval = new Label();
 
-        btnApply = new Button(); btnRelocate = new Button();
-        btnLang = new Button();   // 右上角语言切换
+        tbInterval = NewBox("20");
+
+        cmbLuck = NewCombo(); cmbDmg = NewCombo(); cmbCdr = NewCombo();
+
+        cbInfGold = new CheckBox(); cbInfReroll = new CheckBox(); cbInfBanish = new CheckBox();
+        cbHp = new CheckBox(); cbLuck = new CheckBox(); cbDmg = new CheckBox(); cbCdr = new CheckBox();
         cbTop = new CheckBox();
+        btnRelocate = new Button();
+        btnLang = new Button(); // 右上角语言切换
 
         foreach (Control c in new Control[] {
-            lblTitle, lblStatus, lblBase, lblInfo,
-            lblGold, lblReroll, lblBanish, hintGold, hintReroll, hintBanish,
-            tbGold, tbReroll, tbBanish, btnApply, btnRelocate, btnLang, cbTop }) Controls.Add(c);
+            lblTitle, lblStatus, lblTip, lblBase, lblSec, lblWState, lblInfo, lblMs,
+            lblInfGold, lblInfReroll, lblInfBanish, lblHp, lblLuck, lblDmg, lblCdr, lblInterval,
+            tbInterval, cmbLuck, cmbDmg, cmbCdr,
+            cbInfGold, cbInfReroll, cbInfBanish, cbHp, cbLuck, cbDmg, cbCdr, cbTop,
+            btnRelocate, btnLang }) Controls.Add(c);
 
-        // 语言菜单：各语言以自身名称展示
+        // 语言菜单：用各自语言的名称展示；仅用户手动切换时写入 lang.txt
         for (int i = 0; i < I18n.Codes.Length; i++)
         {
             int idx = i;
             var item = new ToolStripMenuItem(I18n.Names[i]);
-            item.Click += (_, _) => { curLang = idx; ApplyLanguage(); };
+            item.Click += (_, _) => { curLang = idx; ApplyLanguage(); I18n.Save(AppDomain.CurrentDomain.BaseDirectory, curLang); };
             langMenu.Items.Add(item);
         }
         btnLang.Click += (_, _) => langMenu.Show(btnLang, new System.Drawing.Point(btnLang.Width, btnLang.Height), ToolStripDropDownDirection.BelowLeft);
 
         timer = new System.Windows.Forms.Timer { Interval = 1000 };
         timer.Tick += Timer_Tick;
+        writeTimer = new System.Windows.Forms.Timer { Interval = 20 };
+        writeTimer.Tick += WriteTimer_Tick;
 
-        btnApply.Click += BtnApply_Click;
         btnRelocate.Click += (_, _) => RelocateAsync();
         cbTop.CheckedChanged += (_, _) => TopMost = cbTop.Checked;
 
-        tbGold.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { WriteOne(tbGold, Game.OFF_GOLD, "lbl_gold"); e.SuppressKeyPress = true; } };
-        tbReroll.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { WriteOne(tbReroll, Game.OFF_REROLL, "lbl_reroll"); e.SuppressKeyPress = true; } };
-        tbBanish.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { WriteOne(tbBanish, Game.OFF_BANISH, "lbl_banish"); e.SuppressKeyPress = true; } };
+        // 打开开关即持续写入对应值，关闭停止；下拉框在开启时锁定变灰
+        cbInfGold.CheckedChanged += (_, _) => { onInfGold = cbInfGold.Checked; UpdateWriteState(); };
+        cbInfReroll.CheckedChanged += (_, _) => { onInfReroll = cbInfReroll.Checked; UpdateWriteState(); };
+        cbInfBanish.CheckedChanged += (_, _) => { onInfBanish = cbInfBanish.Checked; UpdateWriteState(); };
+        cbHp.CheckedChanged += (_, _) => { onHp = cbHp.Checked; UpdateWriteState(); };
+        cbLuck.CheckedChanged += (_, _) => { onLuck = cbLuck.Checked; cmbLuck.Enabled = !onLuck; SyncLuck(); UpdateWriteState(); };
+        cbDmg.CheckedChanged += (_, _) => { onDmg = cbDmg.Checked; cmbDmg.Enabled = !onDmg; if (onDmg) dmgBase = 0; cdrBase = 0; SyncDmg(); UpdateWriteState(); };
+        cbCdr.CheckedChanged += (_, _) => { onCdr = cbCdr.Checked; cmbCdr.Enabled = !onCdr; if (onCdr) cdrBase = 0; SyncCdr(); UpdateWriteState(); };
+        cmbLuck.SelectedIndexChanged += (_, _) => SyncLuck();
+        cmbDmg.SelectedIndexChanged += (_, _) => SyncDmg();
+        cmbCdr.SelectedIndexChanged += (_, _) => SyncCdr();
 
         Load += (_, _) => { timer.Start(); RelocateAsync(); };
-        FormClosing += (_, _) => timer.Stop();
+        FormClosing += (_, _) => { timer.Stop(); writeTimer.Stop(); if (writeHandle != IntPtr.Zero) { Native.CloseHandle(writeHandle); writeHandle = IntPtr.Zero; } };
 
         ApplyLanguage();
     }
 
     // ===== i18n 与动态布局 =====
-    public void SetLanguage(int idx)
-    {
-        if (idx < 0 || idx >= I18n.Codes.Length) return;
-        curLang = idx;
-        ApplyLanguage();
-    }
-
     void ApplyLanguage()
     {
         I18n.Current = curLang;
@@ -566,21 +710,37 @@ sealed class MainForm : Form
         for (int i = 0; i < langMenu.Items.Count; i++)
             ((ToolStripMenuItem)langMenu.Items[i]).Checked = (i == curLang);
 
-        lblGold.Text = I18n.S("lbl_gold");
-        lblReroll.Text = I18n.S("lbl_reroll");
-        lblBanish.Text = I18n.S("lbl_banish");
-        hintGold.Text = I18n.S("hint_row");
-        hintReroll.Text = I18n.S("hint_row");
-        hintBanish.Text = I18n.S("hint_row");
-        btnApply.Text = I18n.S("btn_apply");
+        lblInfGold.Text = I18n.S("lbl_inf_gold");
+        lblInfReroll.Text = I18n.S("lbl_inf_reroll");
+        lblInfBanish.Text = I18n.S("lbl_inf_banish");
         btnRelocate.Text = I18n.S("btn_relocate");
+
+        lblSec.Text = I18n.S("sec_cont");
+        lblHp.Text = I18n.S("lbl_hp");
+        lblLuck.Text = I18n.S("lbl_luck");
+        lblDmg.Text = I18n.S("lbl_dmg");
+        lblCdr.Text = I18n.S("lbl_cdr");
+        lblInterval.Text = I18n.S("lbl_interval");
+        cbInfGold.Text = I18n.S("cb_cont");
+        cbInfReroll.Text = I18n.S("cb_cont");
+        cbInfBanish.Text = I18n.S("cb_cont");
+        cbHp.Text = I18n.S("cb_cont");
+        cbLuck.Text = I18n.S("cb_cont");
+        cbDmg.Text = I18n.S("cb_cont");
+        cbCdr.Text = I18n.S("cb_cont");
         cbTop.Text = I18n.S("cb_top");
         lblInfo.Text = I18n.S("info");
 
+        FillCombo(cmbLuck, new[] { I18n.S("luck_0"), I18n.S("luck_1"), I18n.S("luck_2") }, cmbLuck.SelectedIndex);
+        FillCombo(cmbDmg, new[] { I18n.S("dmg_0"), I18n.S("dmg_1"), I18n.S("dmg_2"), I18n.S("dmg_3") }, cmbDmg.SelectedIndex);
+        FillCombo(cmbCdr, new[] { I18n.S("cdr_0"), I18n.S("cdr_1"), I18n.S("cdr_2"), I18n.S("cdr_3"), I18n.S("cdr_4") }, cmbCdr.SelectedIndex);
+        SyncLuck(); SyncDmg(); SyncCdr();
+
         lblStatus.Text = I18n.S("status_prefix") + I18n.S(statusKey, statusArgs);
         lblStatus.ForeColor = statusColor;
+        lblTip.Text = I18n.S("tip");
+        UpdateWriteState();
         Relayout();
-        I18n.Save(AppDomain.CurrentDomain.BaseDirectory, curLang);
     }
 
     // 按文本实际测量宽度统一所有列，语言切换后不重叠、不截断
@@ -594,14 +754,14 @@ sealed class MainForm : Form
             Font f = Font;
             int Measure(string s) => (int)Math.Ceiling(g.MeasureString(s, f).Width);
 
-            int labelW = 0, hintW = 0;
-            foreach (var l in new[] { lblGold, lblReroll, lblBanish })
+            int labelW = 0, cbW = 0;
+            foreach (var l in new[] { lblInfGold, lblInfReroll, lblInfBanish, lblHp, lblLuck, lblDmg, lblCdr, lblInterval })
                 labelW = Math.Max(labelW, Measure(l.Text));
-            foreach (var h in new[] { hintGold, hintReroll, hintBanish })
-                hintW = Math.Max(hintW, Measure(h.Text));
-            labelW = Math.Max(labelW, 56) + 8;
-            hintW = Math.Max(hintW, 100);
-            int tbW = Math.Min(110, Math.Max(80, innerW - labelW - hintW - 16));
+            foreach (var c in new[] { cbInfGold, cbInfReroll, cbInfBanish, cbHp, cbLuck, cbDmg, cbCdr })
+                cbW = Math.Max(cbW, Measure(c.Text));
+            labelW = Math.Max(labelW, 64) + 8;
+            cbW = Math.Max(cbW + 24, 64);
+            int tbW = 100;
 
             // 顶行：标题 + 右上角语言按钮
             btnLang.Width = 68; btnLang.Height = 26;
@@ -612,19 +772,28 @@ sealed class MainForm : Form
             lblTitle.Height = 22;
 
             int y = M + 32;
-            lblStatus.Left = M; lblStatus.Top = y; lblStatus.Width = innerW; lblStatus.Height = 20; y += 22;
+            lblStatus.Left = M; lblStatus.Top = y; lblStatus.Width = innerW; lblStatus.Height = 20; y += 21;
+            lblTip.Left = M; lblTip.Top = y; lblTip.Width = innerW; lblTip.Height = 18; y += 20;
             lblBase.Left = M; lblBase.Top = y; lblBase.Width = innerW; lblBase.Height = 18; y += 24;
 
-            PutRow(lblGold, tbGold, hintGold, y, M, labelW, tbW, hintW, rowH); y += rowH;
-            PutRow(lblReroll, tbReroll, hintReroll, y, M, labelW, tbW, hintW, rowH); y += rowH;
-            PutRow(lblBanish, tbBanish, hintBanish, y, M, labelW, tbW, hintW, rowH); y += rowH;
+            lblSec.Left = M; lblSec.Top = y; lblSec.Width = innerW; lblSec.Height = 20; y += 24;
 
-            int btnH = 28, btnGap = 10, halfW = (innerW - btnGap) / 2;
-            btnApply.Left = M; btnApply.Top = y; btnApply.Width = halfW; btnApply.Height = btnH;
-            btnRelocate.Left = M + halfW + btnGap; btnRelocate.Top = y;
-            btnRelocate.Width = innerW - halfW - btnGap; btnRelocate.Height = btnH;
-            y += btnH + 12;
+            // 一行一个功能：固定值项 = 标签 + 开关；预设项 = 标签 + 下拉 + 开关
+            PutToggle(lblInfGold, cbInfGold, y, M, labelW, cbW, rowH); y += rowH;
+            PutToggle(lblInfReroll, cbInfReroll, y, M, labelW, cbW, rowH); y += rowH;
+            PutToggle(lblInfBanish, cbInfBanish, y, M, labelW, cbW, rowH); y += rowH;
+            PutToggle(lblHp, cbHp, y, M, labelW, cbW, rowH); y += rowH;
 
+            PutRow(lblLuck, cmbLuck, cbLuck, y, M, labelW, tbW, cbW, rowH); y += rowH;
+            PutRow(lblDmg, cmbDmg, cbDmg, y, M, labelW, tbW, cbW, rowH); y += rowH;
+            PutRow(lblCdr, cmbCdr, cbCdr, y, M, labelW, tbW, cbW, rowH); y += rowH;
+            PutRow(lblInterval, tbInterval, lblMs, y, M, labelW, 70, 40, rowH); y += rowH;
+
+            // 重新定位移到功能列表下方，独占一行
+            btnRelocate.Left = M; btnRelocate.Top = y; btnRelocate.Width = innerW; btnRelocate.Height = 28;
+            y += 28 + 10;
+
+            lblWState.Left = M; lblWState.Top = y; lblWState.Width = innerW; lblWState.Height = 20; y += 24;
             cbTop.Left = M; cbTop.Top = y; cbTop.Width = innerW; cbTop.Height = 22; y += 28;
 
             lblInfo.Left = M; lblInfo.Top = y; lblInfo.Width = innerW;
@@ -636,14 +805,109 @@ sealed class MainForm : Form
         }
     }
 
-    static void PutRow(Label lab, TextBox tb, Label right, int y, int m, int labelW, int tbW, int rightW, int rowH)
+    static void PutToggle(Label lab, CheckBox cb, int y, int m, int labelW, int cbW, int rowH)
+    {
+        lab.Left = m; lab.Top = y + (rowH - 20) / 2; lab.Width = labelW; lab.Height = 20;
+        cb.Left = m + labelW + 8; cb.Top = y + (rowH - 20) / 2; cb.Width = cbW; cb.Height = 20;
+    }
+
+    static void PutRow(Label lab, Control tb, Control? right, int y, int m, int labelW, int tbW, int rightW, int rowH)
     {
         lab.Left = m; lab.Top = y + (rowH - 20) / 2; lab.Width = labelW; lab.Height = 20;
         tb.Left = m + labelW + 8; tb.Top = y + (rowH - 23) / 2; tb.Width = tbW; tb.Height = 23;
-        right.Left = tb.Left + tbW + 8;
-        right.Top = y + (rowH - 20) / 2;
-        right.Width = rightW;
-        right.Height = 20;
+        if (right != null)
+        {
+            right.Left = tb.Left + tbW + 8;
+            right.Top = y + (rowH - 20) / 2;
+            right.Width = rightW;
+            right.Height = 20;
+        }
+    }
+
+    // ===== 功能逻辑 =====
+    void SyncLuck()
+    {
+        int i = cmbLuck.SelectedIndex;
+        if (i >= 0 && i < LUCK_PRESETS.Length) valLuck = LUCK_PRESETS[i];
+    }
+    void SyncDmg()
+    {
+        int i = cmbDmg.SelectedIndex;
+        if (i >= 0 && i < DMG_PRESCALE.Length) valDmg = DMG_PRESCALE[i];
+    }
+    void SyncCdr()
+    {
+        int i = cmbCdr.SelectedIndex;
+        if (i >= 0 && i < CDR_RETAIN.Length) valCdr = CDR_RETAIN[i];
+    }
+
+    void UpdateWriteState()
+    {
+        var parts = new System.Collections.Generic.List<string>();
+        if (onInfGold) parts.Add(I18n.S("p_gold"));
+        if (onInfReroll) parts.Add(I18n.S("p_reroll"));
+        if (onInfBanish) parts.Add(I18n.S("p_banish"));
+        if (onHp) parts.Add(I18n.S("p_hp"));
+        if (onLuck) parts.Add(I18n.S("p_luck"));
+        if (onDmg) parts.Add(I18n.S("p_dmg"));
+        if (onCdr) parts.Add(I18n.S("p_cdr"));
+        lblWState.Text = parts.Count == 0 ? I18n.S("wstate_off") : I18n.S("wstate_on") + string.Join(" + ", parts);
+        lblWState.ForeColor = parts.Count == 0 ? System.Drawing.Color.Gray : System.Drawing.Color.ForestGreen;
+        if (parts.Count > 0) writeTimer.Start(); else writeTimer.Stop();
+    }
+
+    void WriteTimer_Tick(object? sender, EventArgs e)
+    {
+        if (!onInfGold && !onInfReroll && !onInfBanish && !onHp && !onLuck && !onDmg && !onCdr) return;
+        int iv;
+        if (!int.TryParse(tbInterval.Text.Trim(), out iv)) return;
+        if (iv < 20) iv = 20; if (iv > 1000) iv = 1000;
+        if (writeTimer.Interval != iv) writeTimer.Interval = iv;
+
+        // 用状态检测线程已确认的 pid/基址；writing 时若失效则本轮跳过，绝不在持续写路径里触发全内存重定位
+        if (pid == 0 || baseAddr == 0) return;
+        EnsureWriteHandle();
+        if (writeHandle == IntPtr.Zero) return;
+        try
+        {
+            // 每秒做一次轻量校验，换局/重开后自动后台重定位（不在写路径上直接扫描内存）
+            if (++validateTick >= 1000 / Math.Max(iv, 20))
+            {
+                validateTick = 0;
+                if (!Game.Validate(writeHandle, baseAddr)) { RelocateAsync(); return; }
+            }
+            if (onInfGold)   Game.Write(writeHandle, baseAddr + Game.OFF_GOLD,   FIXED_GOLD);
+            if (onInfReroll) Game.Write(writeHandle, baseAddr + Game.OFF_REROLL, BitConverter.GetBytes(FIXED_REROLL));
+            if (onInfBanish) Game.Write(writeHandle, baseAddr + Game.OFF_BANISH, BitConverter.GetBytes(FIXED_BANISH));
+            if (onHp)
+            {
+                // 固定 10 亿：HP 每帧会被夹回 MaxHP，故两者同步写；42E 实测不崩，UI 显示上限约 4295m
+                Game.Write(writeHandle, baseAddr + Game.OFF_HP, BitConverter.GetBytes(FIXED_HP));
+                Game.Write(writeHandle, baseAddr + Game.OFF_MAXHP, BitConverter.GetBytes(FIXED_HP));
+            }
+            if (onLuck) Game.Write(writeHandle, baseAddr + Game.OFF_LUCK, BitConverter.GetBytes(valLuck));
+            if (onDmg)
+            {
+                // 首次启用/换局时抓一次自然伤害基准（尚未写入前的值），后续按固定倍率写
+                if (dmgBase <= 0f)
+                {
+                    float nat = Game.ReadF32(writeHandle, baseAddr, Game.OFF_DMG);
+                    dmgBase = (!float.IsNaN(nat) && nat > 0f && nat < 1e6f) ? nat : 1f;
+                }
+                Game.Write(writeHandle, baseAddr + Game.OFF_DMG, BitConverter.GetBytes(dmgBase * valDmg));
+            }
+            if (onCdr)
+            {
+                // 首次启用/换局时抓自然冷却系数（0.45~0.75，未写入前），再按档位等比缩减
+                if (cdrBase <= 0f)
+                {
+                    float nat = Game.ReadF32(writeHandle, baseAddr, Game.OFF_CDR);
+                    cdrBase = (!float.IsNaN(nat) && nat > 0.001f && nat < 2f) ? nat : 1f / 1.337f;
+                }
+                Game.Write(writeHandle, baseAddr + Game.OFF_CDR, BitConverter.GetBytes(cdrBase * valCdr));
+            }
+        }
+        catch { }
     }
 
     void SetStatus(string key, System.Drawing.Color color, params object[] args)
@@ -655,11 +919,10 @@ sealed class MainForm : Form
 
     void Log(string msg)
     {
-        try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "gui.log"),
+        try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"gui.log"),
             DateTime.Now.ToString("HH:mm:ss") + " " + msg + "\r\n"); } catch { }
     }
 
-    // 后台定位：全内存扫描放后台线程，UI 不卡死；定位后只读取一次数值作参考
     void RelocateAsync()
     {
         if (busy) return;
@@ -683,41 +946,25 @@ sealed class MainForm : Form
             BeginInvoke(new Action(() =>
             {
                 busy = false;
-                if (Game.FindPid() == 0) { baseAddr = 0; SetStatus("s_game_closed", System.Drawing.Color.OrangeRed); lblBase.Text = ""; return; }
+                if (Game.FindPid() == 0) { baseAddr=0; SetStatus("s_game_closed", System.Drawing.Color.OrangeRed); lblBase.Text=""; return; }
                 pid = proc;
                 if (of == 1) { SetStatus("s_open_fail", System.Drawing.Color.OrangeRed); return; }
                 if (f == 0)
                 {
-                    baseAddr = 0;
+                    baseAddr = 0; dmgBase = 0; cdrBase = 0;
                     SetStatus("s_not_found", System.Drawing.Color.OrangeRed);
                     lblBase.Text = "";
                 }
                 else
                 {
-                    baseAddr = f;
+                    baseAddr = f; dmgBase = 0; cdrBase = 0;
                     SetStatus("s_ready", System.Drawing.Color.ForestGreen);
                     lblBase.Text = $"PID={pid}  角色基址 0x{baseAddr:X}";
-                    ReadOnce();   // 只读取一次，之后不再自动刷新
                 }
             }));
         });
     }
 
-    // 定位成功后读一次当前值作为参考；之后不再刷新，避免覆盖用户输入
-    void ReadOnce()
-    {
-        IntPtr h = Game.Open(pid, false);
-        if (h == IntPtr.Zero) return;
-        try
-        {
-            tbGold.Text = Game.ReadI32(h, baseAddr, Game.OFF_GOLD).ToString();
-            tbReroll.Text = Game.ReadI32(h, baseAddr, Game.OFF_REROLL).ToString();
-            tbBanish.Text = Game.ReadI32(h, baseAddr, Game.OFF_BANISH).ToString();
-        }
-        finally { Native.CloseHandle(h); }
-    }
-
-    // 轻量状态检测：进程存活 + PID 是否变化
     void CheckState()
     {
         int p = Game.FindPid();
@@ -725,7 +972,7 @@ sealed class MainForm : Form
         {
             if (pid != 0 || baseAddr != 0)
             {
-                pid = 0; baseAddr = 0;
+                pid = 0; baseAddr = 0; dmgBase = 0; cdrBase = 0;
                 SetStatus("s_no_game_wait", System.Drawing.Color.OrangeRed);
                 lblBase.Text = "";
             }
@@ -733,9 +980,10 @@ sealed class MainForm : Form
         else if (p != pid && baseAddr != 0)
         {
             Log($"checkstate: pid {pid}->{p}, clear stale base 0x{baseAddr:X}");
-            pid = p; baseAddr = 0;
+            pid = p; baseAddr = 0; dmgBase = 0; cdrBase = 0;
             lblBase.Text = "";
             SetStatus("s_restart", System.Drawing.Color.DodgerBlue);
+            RelocateAsync();
         }
         else pid = p;
     }
@@ -744,108 +992,5 @@ sealed class MainForm : Form
     {
         if (busy) return;
         CheckState();
-    }
-
-    // 统一写入入口：进程在 + 基址新鲜；失效时自动后台重定位并重放写入
-    void DoWrite(Action<IntPtr, long> write)
-    {
-        int p = Game.FindPid();
-        if (p == 0) { baseAddr = 0; pid = 0; SetStatus("s_no_game_short", System.Drawing.Color.OrangeRed); Log("write: game not running"); return; }
-
-        bool needLocate = (p != pid || baseAddr == 0);
-        if (!needLocate)
-        {
-            IntPtr rh = Game.Open(p, false);
-            if (rh == IntPtr.Zero) { SetStatus("s_read_fail", System.Drawing.Color.OrangeRed); Log("write: open read failed"); return; }
-            bool valid = Game.Validate(rh, baseAddr);
-            Native.CloseHandle(rh);
-            needLocate = !valid;
-        }
-
-        if (needLocate)
-        {
-            Log($"write: need relocate (curPid={p} oldPid={pid} base=0x{baseAddr:X})");
-            baseAddr = 0; pid = p;
-            pendingReplay = write;
-            SetStatus("s_relocating", System.Drawing.Color.DodgerBlue);
-            RelocateThen(p);
-            return;
-        }
-
-        pendingReplay = null;
-        ExecWrite(write);
-    }
-
-    void ExecWrite(Action<IntPtr, long> write)
-    {
-        int p = Game.FindPid();
-        if (p == 0 || baseAddr == 0) return;
-        IntPtr h = Game.Open(p, true);
-        if (h == IntPtr.Zero) { SetStatus("s_write_handle_fail", System.Drawing.Color.OrangeRed); Log("write: open write failed"); return; }
-        busy = true;
-        try { Log($"write: execute pid={p} base=0x{baseAddr:X}"); write(h, baseAddr); }
-        finally { Native.CloseHandle(h); busy = false; }
-    }
-
-    Action<IntPtr, long>? pendingReplay;
-
-    void RelocateThen(int p)
-    {
-        if (locThreadBusy) return;
-        locThreadBusy = true;
-        System.Threading.Tasks.Task.Run(() =>
-        {
-            long found = 0; int fail = 0;
-            IntPtr h = Game.Open(p, false);
-            if (h == IntPtr.Zero) fail = 1;
-            else { try { found = Game.Locate(h, null); } finally { Native.CloseHandle(h); } }
-            long f = found; int ff = fail; int proc = p;
-            BeginInvoke(new Action(() =>
-            {
-                locThreadBusy = false;
-                Log($"relocate: pid={proc} found=0x{f:X} fail={ff}");
-                if (f == 0) { SetStatus("s_relocate_fail", System.Drawing.Color.OrangeRed); return; }
-                pid = proc; baseAddr = f;
-                lblBase.Text = $"PID={pid}  角色基址 0x{baseAddr:X}";
-                SetStatus("s_relocated_writing", System.Drawing.Color.ForestGreen);
-                if (pendingReplay != null) { var a = pendingReplay; pendingReplay = null; ExecWrite(a); }
-            }));
-        });
-    }
-
-    void WriteOne(TextBox tb, int off, string labelKey)
-    {
-        int val;
-        if (!int.TryParse(tb.Text.Trim(), out val))
-        { SetStatus("s_invalid_int", System.Drawing.Color.OrangeRed, I18n.S(labelKey)); return; }
-        DoWrite((h, b) =>
-        {
-            bool ok = Game.Write(h, b + off, BitConverter.GetBytes(val));
-            int back = Game.ReadI32(h, b, off);
-            SetStatus(ok && back == val ? "s_written_one" : "s_written_one_fail",
-                ok && back == val ? System.Drawing.Color.ForestGreen : System.Drawing.Color.OrangeRed,
-                ok && back == val ? val.ToString() : back.ToString());
-        });
-    }
-
-    void BtnApply_Click(object? sender, EventArgs e)
-    {
-        if (!int.TryParse(tbGold.Text.Trim(), out int gold)
-            || !int.TryParse(tbReroll.Text.Trim(), out int reroll)
-            || !int.TryParse(tbBanish.Text.Trim(), out int banish))
-        { SetStatus("s_invalid_all", System.Drawing.Color.OrangeRed); return; }
-        DoWrite((h, b) =>
-        {
-            bool g = Game.Write(h, b + Game.OFF_GOLD, BitConverter.GetBytes(gold));
-            bool r = Game.Write(h, b + Game.OFF_REROLL, BitConverter.GetBytes(reroll));
-            bool bb2 = Game.Write(h, b + Game.OFF_BANISH, BitConverter.GetBytes(banish));
-            int bg = Game.ReadI32(h, b, Game.OFF_GOLD);
-            int br = Game.ReadI32(h, b, Game.OFF_REROLL);
-            int bx = Game.ReadI32(h, b, Game.OFF_BANISH);
-            bool all = g && r && bb2 && bg == gold && br == reroll && bx == banish;
-            SetStatus(all ? "s_written_all" : "s_written_all_fail",
-                all ? System.Drawing.Color.ForestGreen : System.Drawing.Color.OrangeRed,
-                bg, br, bx);
-        });
     }
 }

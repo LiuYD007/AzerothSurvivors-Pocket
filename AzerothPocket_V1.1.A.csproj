@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <Platforms>AnyCPU;x64</Platforms>
-    <AssemblyName>AzerothPocket</AssemblyName>
+    <AssemblyName>AzerothPocket_V1.1.A</AssemblyName>
     <ApplicationIcon>game_new.ico</ApplicationIcon>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
   </PropertyGroup>
