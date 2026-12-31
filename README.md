@@ -3,20 +3,20 @@
 > **Alpha 测试版**：仅供本地单人测试使用，非正式发布版本；不支持合作模式。
 
 ## Alpha 版本说明（中文）
-本次 Alpha 对**界面提示做了重大更新**：
-- 状态栏下方新增失效提示：「如助手失效，请在进入对局后升级选择技能卡时重新定位。」
-- 功能改为一行一项、启动时默认全部关闭；勾选开关后预设锁定变灰，取消勾选即停止写入。
-- 首次启动按系统区域自动匹配语言（简体中文 / 繁體中文 / English / Português (BR) / Polski / 日本語），右上角可手动切换。
-- 启动时检测 .NET Framework 4.8，缺失或版本过低会提示安装或修复。
-- 技能冷却预设改为 -20% / -40% / -60% / -80% / MAX（无冷却）。
+相比上一版新增多项重大更新：
+- 新增 **10 亿血量**
+- 新增 **幸运值修改**（100% / 1000% / 10000%）
+- 新增 **伤害倍率修改**（百倍 / 万倍 / 亿倍 / 万亿倍）
+- 新增 **冷却缩减**（-20% / -40% / -60% / -80% / MAX 无冷却）
+- 原有金币、重抽、放逐改为**无限**（40 亿金币、99 次重抽、99 次放逐）
 
 ## Alpha notes (English)
-This Alpha brings **major UI and in-app notice updates**:
-- Added a hint below the status line: "If the assistant stops working, re-locate during level-up skill card selection."
-- One feature per row; all switches default to OFF. Enabling a switch locks its preset dropdown, and disabling stops writing immediately.
-- First launch matches your system locale (zh-CN / zh-TW / en / pt-BR / pl / ja); switch anytime from the top-right language menu.
-- Startup checks for .NET Framework 4.8 and prompts to install or repair it if missing.
-- Cooldown presets: -20% / -40% / -60% / -80% / MAX (no cooldown).
+Major feature update compared with the previous version:
+- Added **1B HP**
+- Added **luck modification** (100% / 1000% / 10000%)
+- Added **damage multiplier** (100x / 10Kx / 100Mx / 1Tx)
+- Added **cooldown reduction** (-20% / -40% / -60% / -80% / MAX no cooldown)
+- Gold, rerolls and banishes are now **unlimited** (4B gold, 99 rerolls, 99 banishes)
 
 ## 环境与用法 / Requirements & usage
 - Windows 10 / 11，需 .NET Framework 4.8；游戏：Azeroth Survivors 0.148.0（Windows x64）
